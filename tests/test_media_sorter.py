@@ -395,6 +395,15 @@ def test_plan_episode_numbered_only_by_season_and_episode_digits(library):
     )
 
 
+def test_plan_episode_takes_the_codec_from_the_file_rather_than_the_release_folder(library):
+    item = sorter.DOWNLOADS / TVS_SEASON
+    download(f"{item.name}/Modern.Family.s01.e02.The.Bicycle.Thief.720p.HEVC.mkv")
+
+    assert sorter.plan(item)[0].destination == (
+        sorter.SERIES / "Modern Family (2009)" / "season_01" / "Modern.Family.s01.e02.The.Bicycle.Thief.720p.HEVC.mkv"
+    )
+
+
 @pytest.mark.parametrize("stem, season, episode", [
     ("tvs-mf-dd51-ded-dl-18p-azhd-x264-601", 6, 1),
     ("tvs-mf-dd51-ded-dl-18p-azhd-avc-1022", 10, 22),
