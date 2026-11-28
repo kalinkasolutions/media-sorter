@@ -306,6 +306,9 @@ def episode_number_in_season(stem: str, season: int) -> int | None:
 def guess_release(relative_path: str) -> dict:
     """guessit's reading of a download, with the episode it misses in "Show.S06.../tvs-mf-x264-601.mkv"."""
     guess = dict(guessit(relative_path))
+    # a converted file says what it is now; its folder still names the release it came from ("x264-TVS")
+    in_file_name = guessit(Path(relative_path).name)
+    guess.update({key: in_file_name[key] for key in ("video_codec", "screen_size") if key in in_file_name})
     season = guess.get("season")
     if guess.get("type") == "episode" and isinstance(season, int) and guess.get("episode") is None:
         episode = episode_number_in_season(Path(relative_path).stem, season)
