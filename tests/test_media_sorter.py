@@ -1166,6 +1166,22 @@ def test_api_takes_the_show_from_the_folder_above_a_season_folder(library, api):
     assert (body["series"], body["season"], body["episodes"]) == ("Modern Family", 1, [1])
 
 
+def test_api_takes_the_show_from_the_file_when_the_folder_above_a_season_folder_is_no_show(library, host_paths, api):
+    path = "/mnt/shared/jdownloader/season_01/Modern.Family.s01.e02.The.Bicycle.Thief.1080p.H264.mkv"
+
+    status, body = identify(api, path=path, codec="HEVC")
+
+    assert status == 200
+    assert body["file_name"] == "Modern.Family.s01.e02.The.Bicycle.Thief.1080p.HEVC.mkv"
+
+
+def test_api_answers_404_when_neither_the_folder_nor_the_file_names_a_known_show(library, api):
+    status, body = identify(api, path="/mnt/media/Unknown Show/season_01/Other.Show.s01.e02.mkv")
+
+    assert status == 404
+    assert "TMDb has no series 'Other Show'" in body["error"]
+
+
 def test_api_identifies_a_movie(library, api):
     status, body = identify(api, path="/x/Dune.Part.Two.2024.1080p.WEB-DL.x265-GRP/movie.mkv")
 
