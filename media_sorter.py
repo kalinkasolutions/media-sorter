@@ -398,14 +398,26 @@ def split_name(name: str) -> tuple[str, int | None]:
     return without_year(name), int(year[1]) if year else None
 
 
+def show_named_by_folder(video: Path) -> dict:
+    """The title and year of the show folder above a season folder, as in "Elsbeth/Season 3/4sf-elsbeth-sd-s03e02.mkv".
+
+    Empty when TMDb has no such show: above a season folder straight in the downloads is only "jdownloader".
+    """
+    if season_number_in(video.parent.name) is None:
+        return {}
+    folder = guessit(video.parent.parent.name)
+    if "title" not in folder or not tmdb_lookup("tv", folder["title"], folder.get("year")):
+        return {}
+    return {key: folder[key] for key in ("title", "year") if key in folder}
+
+
 def identify(path: str, codec: str | None = None, resolution: str | None = None) -> dict:
     """What the API tells about a video; codec and resolution replace the release's, for a converted copy."""
     video = Path(path)
     guess = guess_release(release_path(path))
-    # in a library, "Elsbeth/Season 3/4sf-elsbeth-sd-s03e02.mkv": the show folder names the show, the file doesn't
-    if guess.get("type") == "episode" and season_number_in(video.parent.name) is not None:
-        show_folder = guessit(video.parent.parent.name)
-        guess.update({key: show_folder[key] for key in ("title", "year") if key in show_folder})
+    if guess.get("type") == "episode":
+        # in a library the show folder names the show, the file often doesn't
+        guess.update(show_named_by_folder(video))
     if codec:
         guess["video_codec"] = codec
     if resolution:
