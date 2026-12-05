@@ -359,12 +359,21 @@ def plan_episode(video: Path, guess: dict) -> Placement:
     return Placement(video, folder / file_name, "show")
 
 
+def without_group_tag(title: str) -> str | None:
+    """"the good place" for "tvp-the-good-place": guessit keeps a scene group's tag in front of the show."""
+    tag, dash, show = title.partition("-")
+    if not dash or not show or " " in title or len(tag) > 4:
+        return None
+    return show.replace("-", " ")
+
+
 def show_match(video: Path, guess: dict) -> TmdbMatch:
     if guess.get("type") != "episode" or not {"title", "season", "episode"} <= guess.keys():
         raise NotRecognised(f"no season/episode in {video.name}")
     if isinstance(guess["season"], list):
         raise NotRecognised(f"{video.name} spans several seasons")
-    show = tmdb_lookup("tv", guess["title"], guess.get("year"))
+    queries = list(filter(None, [guess["title"], without_group_tag(guess["title"])]))
+    show = next(filter(None, (tmdb_lookup("tv", query, guess.get("year")) for query in queries)), None)
     if not show:
         raise NotRecognised(f"TMDb has no series '{guess['title']}'")
     return show
