@@ -1175,6 +1175,24 @@ def test_api_takes_the_show_from_the_file_when_the_folder_above_a_season_folder_
     assert body["file_name"] == "Modern.Family.s01.e02.The.Bicycle.Thief.1080p.HEVC.mkv"
 
 
+def test_api_takes_the_show_from_a_file_name_with_a_group_tag_in_front(library, host_paths, api):
+    status, body = identify(api, path="/mnt/shared/jdownloader/season_01/tvp-modern-family-s01e02-720p.mkv", codec="HEVC")
+
+    assert status == 200
+    assert body["file_name"] == "Modern.Family.s01.e02.The.Bicycle.Thief.720p.HEVC.mkv"
+
+
+@pytest.mark.parametrize("title, show", [
+    ("tvp-lucifer", "lucifer"),
+    ("tvp-the-good-place", "the good place"),
+    ("Spider-Man", None),
+    ("modern family", None),
+    ("Lucifer", None),
+])
+def test_without_group_tag_drops_a_short_tag_before_the_show(title, show):
+    assert sorter.without_group_tag(title) == show
+
+
 def test_api_answers_404_when_neither_the_folder_nor_the_file_names_a_known_show(library, api):
     status, body = identify(api, path="/mnt/media/Unknown Show/season_01/Other.Show.s01.e02.mkv")
 
