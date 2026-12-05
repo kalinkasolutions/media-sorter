@@ -6,7 +6,8 @@ Series:  SERIES/Show (Year)/season_01/Show.s01.e02.Episode.Title.1080p.HEVC.mkv
 Games:   GAMES/Game (Year)/Game-Group.iso, other files keep their names and subfolders
 Updates: GAMES/Game (Year)/update-301524-302256/<original file names>
 
-Anything that isn't a recognisable movie or episode is left where it is.
+Subtitle files go along with their video, renamed like it: Show.s01.e02.Episode.Title.1080p.HEVC.en.srt
+Anything that isn't a recognisable movie or episode is left where it is, and so is a folder with a .skip file.
 
 An HTTP API on API_PORT (default 14141) names a video the same way, for tools that convert or rename
 files: POST /identify {"path": ..., "codec": "HEVC", "resolution": "1080p"} (codec and resolution
@@ -55,6 +56,7 @@ SETTLE_SECONDS = int(os.environ.get("SETTLE_SECONDS", "0" if DRY_RUN else "300")
 API_PORT = int(os.environ.get("API_PORT", "14141"))
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".wmv"}
+SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".sub", ".idx", ".sup", ".vtt"}
 # disc images and installers; the folder holding one is a game
 GAME_EXTENSIONS = {".iso", ".exe", ".msi", ".bin", ".cue", ".nsp", ".xci", ".nsz", ".pkg", ".chd", ".rvz", ".wbfs"}
 # the download site's links, not part of the game
@@ -125,6 +127,10 @@ def snapshot(item: Path) -> tuple[int, int]:
 
 def is_unfinished(item: Path) -> bool:
     return any(path.suffix.lower() in UNFINISHED_SUFFIXES for path in files_in(item))
+
+
+def is_kept_out(item: Path) -> bool:
+    return (item / SKIP_MARKER).exists()
 
 
 def is_sample(path: Path) -> bool:
@@ -332,8 +338,49 @@ def plan(item: Path) -> list[Placement]:
     main = guesses[videos[0]]
 
     if main.get("type") == "episode":
-        return [plan_episode(video, guess) for video, guess in guesses.items()]
-    return [plan_movie(videos[0], main)]
+        placements = [plan_episode(video, guess) for video, guess in guesses.items()]
+    else:
+        placements = [plan_movie(videos[0], main)]
+    return placements + subtitle_placements(item, placements)
+
+
+def subtitle_placements(item: Path, video_placements: list[Placement]) -> list[Placement]:
+    """Each subtitle file next to the video it belongs to, under the video's new name."""
+    subtitles = sorted(path for path in files_in(item) if path.suffix.lower() in SUBTITLE_EXTENSIONS)
+    only_video = len(video_placements) == 1
+    placements: list[Placement] = []
+    taken: set[Path] = set()
+    for subtitle in subtitles:
+        for video in video_placements:
+            tail = subtitle_tail(subtitle, video.source, only_video)
+            if tail is None:
+                continue
+            destination = unique_destination(video.destination.parent / (video.destination.stem + tail), taken)
+            taken.add(destination)
+            placements.append(Placement(subtitle, destination, video.plex_type))
+            break
+    return placements
+
+
+def subtitle_tail(subtitle: Path, video: Path, only_video: bool) -> str | None:
+    """What follows the video's name in the subtitle's new name, like ".en.srt"; None when it is another video's."""
+    if subtitle.name.lower().startswith(video.stem.lower() + "."):
+        return subtitle.name[len(video.stem):]
+    # "Subs/<video name>/2_English.srt", or any subtitle in a download with a single video
+    if only_video or subtitle.parent.name.lower() == video.stem.lower():
+        language = re.sub(r"^\d+_", "", subtitle.stem.rsplit(".", 1)[-1])
+        return f".{language}{subtitle.suffix.lower()}"
+    return None
+
+
+def unique_destination(destination: Path, taken: set[Path]) -> Path:
+    """"Show.s01.e01.2.English.srt" when two subtitles would get the same name; Plex reads the language last."""
+    base, _, language = destination.stem.rpartition(".")
+    candidate, number = destination, 2
+    while candidate in taken:
+        candidate = destination.with_name(f"{base}.{number}.{language}{destination.suffix}")
+        number += 1
+    return candidate
 
 
 def plan_movie(video: Path, guess: dict) -> Placement:
@@ -680,7 +727,11 @@ def file_into_library(item: Path, placements: list[Placement]) -> None:
         more = f" and {len(clashes) - 3} more" if len(clashes) > 3 else ""
         raise NotRecognised(f"already in the library: {', '.join(map(shown, clashes[:3]))}{more}")
 
-    for placement in placements:
+    for number, placement in enumerate(placements):
+        # a big download takes a while: a .skip added meanwhile stops it before the next file
+        if is_kept_out(item):
+            log.info("Stopped filing %s: it got a %s file, %d of %d files filed", item.name, SKIP_MARKER, number, len(placements))
+            return
         try:
             move_into_library(placement.source, placement.destination)
         except OSError as error:
@@ -688,7 +739,7 @@ def file_into_library(item: Path, placements: list[Placement]) -> None:
         if placement.plex_type:
             log.info("Moved %s", move_line(placement))
         # only movies: a season folder holds other episodes, not other versions
-        if placement.plex_type == "movie":
+        if placement.plex_type == "movie" and placement.source.suffix.lower() in VIDEO_EXTENSIONS:
             versions = len(videos_in(placement.destination.parent))
             if versions > 1:
                 # the Grafana alert "media-sorter duplicate" matches this wording; change both together
@@ -697,12 +748,21 @@ def file_into_library(item: Path, placements: list[Placement]) -> None:
     for line in game_move_lines(placements):
         log.info("Moved %s", line)
 
+    if not item.is_dir():
+        return
+    if is_kept_out(item):
+        log.info("Filed %s, but kept the download folder: it got a %s file", item.name, SKIP_MARKER)
+        return
+    unmatched = [path for path in files_in(item) if path.suffix.lower() in SUBTITLE_EXTENSIONS]
+    if unmatched:
+        log.warning("Filed %s, but kept the download folder: %d subtitle files fit no video, like %s",
+                    item.name, len(unmatched), unmatched[0].relative_to(item))
+        return
     # what's left is .url/.txt/.html/.nfo, samples and extracted archives
-    if item.is_dir():
-        try:
-            shutil.rmtree(item)
-        except OSError as error:
-            log.error("Filed %s, but could not delete the download folder: %s", item.name, error.strerror or error)
+    try:
+        shutil.rmtree(item)
+    except OSError as error:
+        log.error("Filed %s, but could not delete the download folder: %s", item.name, error.strerror or error)
 
 
 def move_line(placement: Placement) -> str:
@@ -791,7 +851,7 @@ def watch() -> None:
                 continue
             if skipped.get(item) == current:
                 continue
-            if (item / SKIP_MARKER).exists():
+            if is_kept_out(item):
                 log.info("Skipping %s: it has a %s file", item.name, SKIP_MARKER)
                 # deleting the marker changes the snapshot, which makes it a candidate again
                 skipped[item] = current

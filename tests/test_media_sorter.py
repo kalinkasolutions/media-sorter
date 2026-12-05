@@ -693,6 +693,109 @@ def test_failed_cleanup_still_counts_as_filed(library, monkeypatch, caplog):
     assert "could not delete the download folder: Permission denied" in caplog.text
 
 
+# Subtitles
+
+
+def test_subtitles_next_to_an_episode_are_renamed_like_it(library):
+    item = sorter.DOWNLOADS / "Modern.Family.S01.1080p.WEB.H264"
+    download(f"{item.name}/modern.family.s01e01.1080p.web.h264.mkv")
+    download(f"{item.name}/modern.family.s01e01.1080p.web.h264.en.srt")
+    download(f"{item.name}/modern.family.s01e01.1080p.web.h264.de.forced.srt")
+    download(f"{item.name}/modern.family.s01e02.1080p.web.h264.mkv")
+    download(f"{item.name}/modern.family.s01e02.1080p.web.h264.srt")
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    season = "series/Modern Family (2009)/season_01"
+    assert library_files(library) == [
+        f"{season}/Modern.Family.s01.e01.Pilot.1080p.H264.de.forced.srt",
+        f"{season}/Modern.Family.s01.e01.Pilot.1080p.H264.en.srt",
+        f"{season}/Modern.Family.s01.e01.Pilot.1080p.H264.mkv",
+        f"{season}/Modern.Family.s01.e02.The.Bicycle.Thief.1080p.H264.mkv",
+        f"{season}/Modern.Family.s01.e02.The.Bicycle.Thief.1080p.H264.srt",
+    ]
+    assert not item.exists()
+
+
+def test_subtitles_in_a_subs_folder_named_after_the_episode_take_their_language(library):
+    item = sorter.DOWNLOADS / "Modern.Family.S01.1080p.WEB.H264"
+    download(f"{item.name}/modern.family.s01e01.1080p.web.h264.mkv")
+    download(f"{item.name}/modern.family.s01e02.1080p.web.h264.mkv")
+    download(f"{item.name}/Subs/modern.family.s01e01.1080p.web.h264/2_English.srt")
+    download(f"{item.name}/Subs/modern.family.s01e01.1080p.web.h264/3_English.srt")
+    download(f"{item.name}/Subs/modern.family.s01e02.1080p.web.h264/2_German.srt")
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    season = "series/Modern Family (2009)/season_01"
+    assert [name for name in library_files(library) if name.endswith(".srt")] == [
+        f"{season}/Modern.Family.s01.e01.Pilot.1080p.H264.2.English.srt",
+        f"{season}/Modern.Family.s01.e01.Pilot.1080p.H264.English.srt",
+        f"{season}/Modern.Family.s01.e02.The.Bicycle.Thief.1080p.H264.German.srt",
+    ]
+
+
+def test_any_subtitle_of_a_single_movie_goes_with_it(library):
+    item = sorter.DOWNLOADS / "Tornado.2025.1080p"
+    download(f"{item.name}/tornado.mkv")
+    download(f"{item.name}/Subs/English.srt")
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert library_files(library) == ["movies/Tornado (2025)/tornado.English.srt", "movies/Tornado (2025)/tornado.mkv"]
+
+
+def test_a_subtitle_that_fits_no_episode_keeps_the_download_folder(library, caplog):
+    item = sorter.DOWNLOADS / "Modern.Family.S01.1080p.WEB.H264"
+    download(f"{item.name}/modern.family.s01e01.1080p.web.h264.mkv")
+    download(f"{item.name}/modern.family.s01e02.1080p.web.h264.mkv")
+    download(f"{item.name}/commentary.srt")
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert [path.name for path in item.iterdir()] == ["commentary.srt"]
+    assert "kept the download folder: 1 subtitle files fit no video, like commentary.srt" in caplog.text
+
+
+# Skip marker while filing
+
+
+def test_a_skip_marker_added_while_filing_stops_before_the_next_file(library, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    item = sorter.DOWNLOADS / "Modern.Family.S01.1080p.WEB.H264"
+    download(f"{item.name}/modern.family.s01e01.1080p.web.h264.mkv")
+    download(f"{item.name}/modern.family.s01e02.1080p.web.h264.mkv")
+    move = sorter.move_into_library
+
+    def move_then_mark(source, destination):
+        move(source, destination)
+        (item / ".skip").touch()
+
+    monkeypatch.setattr(sorter, "move_into_library", move_then_mark)
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert len(library_files(library)) == 1
+    assert len(sorter.videos_in(item)) == 1 and (item / ".skip").exists()
+    assert "Stopped filing Modern.Family.S01.1080p.WEB.H264: it got a .skip file, 1 of 2 files filed" in caplog.text
+
+
+def test_a_skip_marker_added_during_the_last_file_keeps_the_download_folder(library, monkeypatch):
+    item = sorter.DOWNLOADS / "Tornado.2025.1080p"
+    download(f"{item.name}/tornado.mkv")
+    download(f"{item.name}/tornado.nfo")
+    move = sorter.move_into_library
+
+    def move_then_mark(source, destination):
+        move(source, destination)
+        (item / ".skip").touch()
+
+    monkeypatch.setattr(sorter, "move_into_library", move_then_mark)
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert library_files(library) == ["movies/Tornado (2025)/tornado.mkv"]
+    assert sorted(path.name for path in item.iterdir()) == [".skip", "tornado.nfo"]
+
+
 # Watching
 
 
