@@ -9,6 +9,10 @@ Updates: GAMES/Game (Year)/update-301524-302256/<original file names>
 Subtitle files go along with their video, renamed like it: Show.s01.e02.Episode.Title.1080p.HEVC.en.srt
 Anything that isn't a recognisable movie or episode is left where it is, and so is a folder with a .skip file.
 
+One version per movie, episode or game: when the library already has one, in any quality, nothing is copied and
+media-sorter writes a .duplicate file into the download folder, saying what is in the way. A .replace file in the
+download folder files it anyway and deletes the old version, once the new video is at least as long.
+
 An HTTP API on API_PORT (default 14141) names a video the same way, for tools that convert or rename
 files: POST /identify {"path": ..., "codec": "HEVC", "resolution": "1080p"} (codec and resolution
 optional), GET /health. No authentication, so it must only be reachable from the internal network.
@@ -23,6 +27,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -72,6 +77,12 @@ MAIN_GAME_TYPES = {0, 8, 9, 10, 11}
 UNFINISHED_SUFFIXES = {".part"}
 # a download folder containing this file is left alone; JDownloader needs the folder's name kept
 SKIP_MARKER = ".skip"
+REPLACE_MARKER = ".replace"
+# written by media-sorter, naming what is already in the library
+DUPLICATE_MARKER = ".duplicate"
+MARKERS = {SKIP_MARKER, REPLACE_MARKER, DUPLICATE_MARKER}
+# a different cut or a PAL speed-up runs a few percent shorter, a broken download much shorter
+MIN_REPLACEMENT_LENGTH = 0.9
 # names an unfinished copy in the library, so a leftover from a killed container is plainly safe to delete
 PARTIAL_SUFFIX = ".media-sorter.partial"
 
@@ -110,6 +121,10 @@ class NotRecognised(Exception):
     pass
 
 
+class Duplicate(NotRecognised):
+    pass
+
+
 class MoveFailed(Exception):
     pass
 
@@ -131,6 +146,10 @@ def is_unfinished(item: Path) -> bool:
 
 def is_kept_out(item: Path) -> bool:
     return (item / SKIP_MARKER).exists()
+
+
+def wants_replace(item: Path) -> bool:
+    return (item / REPLACE_MARKER).exists()
 
 
 def is_sample(path: Path) -> bool:
@@ -607,7 +626,7 @@ def plan_game(root: Path) -> list[Placement]:
     update = update_folder_name(release)
     if update:
         folder /= update
-    files = [path for path in files_in(root) if path.suffix.lower() not in LINK_EXTENSIONS]
+    files = [path for path in files_in(root) if path.suffix.lower() not in LINK_EXTENSIONS and path.name not in MARKERS]
     # an update keeps its file names; several discs too, so they don't all become the same file
     images = [] if update else [path for path in files if path.suffix.lower() == ".iso"]
     image_name = f"{without_year(match)}-{group}.iso" if group else f"{without_year(match)}.iso"
@@ -688,6 +707,117 @@ def game_name(result: dict) -> str:
     return safe_filename(result["name"] + year)
 
 
+def is_video(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def episodes_named_in(file_name: str) -> set[int]:
+    guess = guessit(file_name, {"type": "episode"})
+    return set(episode_numbers(guess)) if "episode" in guess else set()
+
+
+def library_videos(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return sorted(path for path in folder.iterdir() if path.is_file() and is_video(path) and not is_sample(path))
+
+
+def subtitles_of(video: Path) -> list[Path]:
+    prefix = video.stem.lower() + "."
+    return sorted(path for path in video.parent.iterdir()
+                  if path.suffix.lower() in SUBTITLE_EXTENSIONS and path.name.lower().startswith(prefix))
+
+
+def videos_replaced_by(destination: Path, plex_type: str) -> list[Path]:
+    """The library's versions of the same movie or episode, in any quality."""
+    videos = library_videos(destination.parent)
+    if plex_type == "movie":
+        return videos
+    episodes = episodes_named_in(destination.name)
+    return [video for video in videos if episodes & episodes_named_in(video.name)]
+
+
+def game_target(destination: Path) -> Path:
+    """The game's folder, or the update's folder inside it for an update."""
+    parts = destination.relative_to(GAMES).parts
+    game = GAMES / parts[0]
+    return game / parts[1] if len(parts) > 2 and parts[1].startswith("update") else game
+
+
+def game_files(target: Path) -> list[Path]:
+    """The files of the game or update in target; a game's updates are no older versions of it."""
+    if not target.is_dir():
+        return []
+    is_game = target.parent == GAMES
+    return sorted(path for path in target.rglob("*") if path.is_file()
+                  and not (is_game and path.relative_to(target).parts[0].startswith("update")))
+
+
+def library_versions(placements: list[Placement]) -> list[Path]:
+    """What the library holds that filing placements would replace."""
+    found: dict[Path, None] = {}
+    for target in dict.fromkeys(game_target(placement.destination) for placement in placements if placement.plex_type is None):
+        found.update(dict.fromkeys(game_files(target)))
+    for placement in placements:
+        if placement.plex_type and is_video(placement.destination):
+            for video in videos_replaced_by(placement.destination, placement.plex_type):
+                found.update(dict.fromkeys([video, *subtitles_of(video)]))
+        elif placement.destination.exists():
+            found[placement.destination] = None
+    return list(found)
+
+
+def video_seconds(path: Path) -> float | None:
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=120,
+        )
+        return float(result.stdout.strip())
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def minutes(seconds: float) -> str:
+    return f"{round(seconds / 60)} min"
+
+
+def shorter_replacements(placements: list[Placement]) -> list[str]:
+    """Why a new video must not replace the library's, like a download that broke off halfway."""
+    problems = []
+    for placement in placements:
+        if not (placement.plex_type and is_video(placement.source)):
+            continue
+        old_lengths = {video: video_seconds(video) for video in videos_replaced_by(placement.destination, placement.plex_type)}
+        old_lengths = {video: seconds for video, seconds in old_lengths.items() if seconds}
+        if not old_lengths:
+            continue
+        new_seconds = video_seconds(placement.source)
+        longest = max(old_lengths, key=old_lengths.get)
+        if new_seconds is None:
+            problems.append(f"not replaced: ffprobe can't read the length of {placement.source.name}")
+        elif new_seconds < old_lengths[longest] * MIN_REPLACEMENT_LENGTH:
+            problems.append(f"not replaced: {placement.source.name} runs {minutes(new_seconds)}, "
+                            f"{shown(longest)} runs {minutes(old_lengths[longest])}")
+    return problems
+
+
+def mark_duplicate(item: Path, lines: list[str]) -> None:
+    # a single file has no folder to hold the marker; the log has to do
+    if item.is_dir():
+        (item / DUPLICATE_MARKER).write_text("".join(f"{line}\n" for line in lines))
+
+
+def delete_from_library(paths: list[Path]) -> None:
+    folders = {path.parent for path in paths}
+    for path in paths:
+        path.unlink(missing_ok=True)
+    # a replaced game can leave its subfolders empty
+    for folder in sorted(folders, key=lambda folder: len(folder.parts), reverse=True):
+        if folder.is_relative_to(GAMES) and folder != GAMES and not any(folder.iterdir()):
+            folder.rmdir()
+
+
 def is_identical_copy(source: Path, destination: Path) -> bool:
     return destination.is_file() and source.is_file() and filecmp.cmp(source, destination, shallow=False)
 
@@ -722,15 +852,25 @@ def file_into_library(item: Path, placements: list[Placement]) -> None:
             log.info("Already filed %s -> %s, deleted the download", placement.source.relative_to(DOWNLOADS), shown(placement.destination))
     placements = [placement for placement in placements if placement.source.exists()]
 
-    clashes = [placement.destination for placement in placements if placement.destination.exists()]
-    if clashes:
-        more = f" and {len(clashes) - 3} more" if len(clashes) > 3 else ""
-        raise NotRecognised(f"already in the library: {', '.join(map(shown, clashes[:3]))}{more}")
+    old_versions = library_versions(placements)
+    if old_versions and not wants_replace(item):
+        mark_duplicate(item, [f"already in the library: {shown(path)}" for path in old_versions])
+        more = f" and {len(old_versions) - 3} more" if len(old_versions) > 3 else ""
+        raise Duplicate(f"already in the library: {', '.join(map(shown, old_versions[:3]))}{more}")
+    if old_versions:
+        problems = shorter_replacements(placements)
+        if problems:
+            mark_duplicate(item, problems)
+            raise Duplicate("; ".join(problems))
 
     for number, placement in enumerate(placements):
         # a big download takes a while: a .skip added meanwhile stops it before the next file
         if is_kept_out(item):
             log.info("Stopped filing %s: it got a %s file, %d of %d files filed", item.name, SKIP_MARKER, number, len(placements))
+            if old_versions and number:
+                # the next round would take the files just filed for old versions and delete them
+                (item / REPLACE_MARKER).unlink(missing_ok=True)
+                log.info("Removed the %s file of %s, the old version stays", REPLACE_MARKER, item.name)
             return
         try:
             move_into_library(placement.source, placement.destination)
@@ -738,18 +878,19 @@ def file_into_library(item: Path, placements: list[Placement]) -> None:
             raise MoveFailed(f"{placement.source.name} -> {shown(placement.destination)}: {error.strerror or error}")
         if placement.plex_type:
             log.info("Moved %s", move_line(placement))
-        # only movies: a season folder holds other episodes, not other versions
-        if placement.plex_type == "movie" and placement.source.suffix.lower() in VIDEO_EXTENSIONS:
-            versions = len(videos_in(placement.destination.parent))
-            if versions > 1:
-                # the Grafana alert "media-sorter duplicate" matches this wording; change both together
-                log.info("Duplicate: copied %s, the folder now has %d versions", placement.destination.parent.name, versions)
 
     for line in game_move_lines(placements):
         log.info("Moved %s", line)
 
+    # a new file under an old file's name has already taken its place
+    replaced = [path for path in old_versions if path not in {placement.destination for placement in placements}]
+    delete_from_library(replaced)
+    if old_versions:
+        log.info("Replaced %d old files with %s, like %s", len(old_versions), item.name, shown(old_versions[0]))
+
     if not item.is_dir():
         return
+    (item / DUPLICATE_MARKER).unlink(missing_ok=True)
     if is_kept_out(item):
         log.info("Filed %s, but kept the download folder: it got a %s file", item.name, SKIP_MARKER)
         return
@@ -878,7 +1019,8 @@ def watch() -> None:
                     skipped[item] = current
             except NotRecognised as reason:
                 log.warning("Leaving %s: %s", item.name, reason)
-                skipped[item] = current
+                # taken again, as a .duplicate file it just got changes it
+                skipped[item] = snapshot(item)
             except MoveFailed as reason:
                 log.error("Move failed for %s: %s", item.name, reason)
                 # retried once the download changes or on a trigger, not every poll

@@ -106,6 +106,8 @@ def library(tmp_path, monkeypatch):
     monkeypatch.setattr(sorter, "tmdb_search", fake_tmdb_search)
     monkeypatch.setattr(sorter, "tmdb_season_episodes", lambda show_id, season: EPISODES.get((show_id, season), []))
     monkeypatch.setattr(sorter, "igdb_search", lambda query: GAMES.get(query, []))
+    # one byte per second keeps the length check apart from ffprobe
+    monkeypatch.setattr(sorter, "video_seconds", lambda path: path.stat().st_size)
     sorter.tmdb_lookup.cache_clear()
     sorter.episode_titles.cache_clear()
     sorter.igdb_lookup.cache_clear()
@@ -538,34 +540,157 @@ def test_file_into_library_in_a_dry_run_moves_nothing(library, monkeypatch):
     assert library_files(library) == []
 
 
-def test_another_release_of_a_movie_goes_next_to_the_one_in_the_library(library):
-    existing = sorter.MOVIES / "Tornado (2025)" / "tornado.2025.720p.web.mkv"
-    existing.parent.mkdir(parents=True)
-    existing.write_bytes(b"older version")
+def library_file(relative_path: str, content: bytes = b"older version"):
+    path = sorter.MOVIES.parent / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def test_another_release_of_a_movie_is_marked_as_duplicate_and_not_copied(library, host_paths):
+    library_file("movies/Tornado (2025)/tornado.2025.720p.web.mkv")
     item = sorter.DOWNLOADS / "Tornado.2025.2160p.WEB"
     download(f"{item.name}/tornado.2025.2160p.web.mkv")
+
+    with pytest.raises(sorter.Duplicate, match="already in the library: /mnt/movies/Tornado"):
+        sorter.file_into_library(item, sorter.plan(item))
+
+    assert library_files(library) == ["movies/Tornado (2025)/tornado.2025.720p.web.mkv"]
+    assert (item / ".duplicate").read_text() == "already in the library: /mnt/movies/Tornado (2025)/tornado.2025.720p.web.mkv\n"
+    assert (item / "tornado.2025.2160p.web.mkv").exists()
+
+
+def test_the_same_episode_in_another_quality_is_a_duplicate(library):
+    library_file("series/The Bear (2022)/season_02/The.Bear.s02.e05.720p.x264.mkv")
+    item = sorter.DOWNLOADS / "The.Bear.S02E05.1080p.WEB"
+    download(f"{item.name}/the.bear.s02e05.1080p.mkv")
+
+    with pytest.raises(sorter.Duplicate):
+        sorter.file_into_library(item, sorter.plan(item))
+
+    assert (item / ".duplicate").exists()
+
+
+def test_an_episode_in_a_double_episode_file_is_a_duplicate(library):
+    library_file("series/Modern Family (2009)/season_01/Modern.Family.s01.e01-e02.Pilot.mkv")
+    item = sorter.DOWNLOADS / "Modern.Family.S01E02.1080p.WEB"
+    download(f"{item.name}/modern.family.s01e02.1080p.mkv")
+
+    with pytest.raises(sorter.Duplicate):
+        sorter.file_into_library(item, sorter.plan(item))
+
+
+def test_a_loose_duplicate_file_gets_no_marker(library):
+    library_file("movies/Tornado (2025)/tornado.720p.mkv")
+    item = download("Tornado.2025.1080p.mkv")
+
+    with pytest.raises(sorter.Duplicate):
+        sorter.file_into_library(item, sorter.plan(item))
+
+    assert item.exists()
+    assert list(sorter.DOWNLOADS.iterdir()) == [item]
+
+
+def test_replace_marker_files_the_new_version_and_deletes_the_old_with_its_subtitles(library, caplog):
+    caplog.set_level("INFO")
+    old = library_file("movies/Tornado (2025)/tornado.2025.720p.web.mkv")
+    library_file("movies/Tornado (2025)/tornado.2025.720p.web.en.srt")
+    library_file("movies/Tornado (2025)/poster.jpg")
+    item = sorter.DOWNLOADS / "Tornado.2025.2160p.WEB"
+    download(f"{item.name}/tornado.2025.2160p.web.mkv", size=old.stat().st_size)
+    download(f"{item.name}/.replace", size=0)
 
     sorter.file_into_library(item, sorter.plan(item))
 
     assert library_files(library) == [
+        "movies/Tornado (2025)/poster.jpg",
         "movies/Tornado (2025)/tornado.2025.2160p.web.mkv",
-        "movies/Tornado (2025)/tornado.2025.720p.web.mkv",
     ]
-    assert existing.read_bytes() == b"older version"
     assert not item.exists()
+    assert "Replaced 2 old files with Tornado.2025.2160p.WEB" in caplog.text
 
 
-def test_a_second_version_logs_a_duplicate_line_for_the_alert(library, caplog):
-    caplog.set_level("INFO")
-    existing = sorter.MOVIES / "Tornado (2025)" / "tornado.2025.720p.web.mkv"
-    existing.parent.mkdir(parents=True)
-    existing.write_bytes(b"older version")
-    item = sorter.DOWNLOADS / "Tornado.2025.2160p.WEB"
-    download(f"{item.name}/tornado.2025.2160p.web.mkv")
+def test_replace_overwrites_a_file_of_the_same_name(library):
+    library_file("movies/Tornado (2025)/tornado.mkv", b"old")
+    item = sorter.DOWNLOADS / "Tornado.2025.1080p"
+    download(f"{item.name}/tornado.mkv", size=10)
+    download(f"{item.name}/.replace", size=0)
 
     sorter.file_into_library(item, sorter.plan(item))
 
-    assert "Duplicate: copied Tornado (2025), the folder now has 2 versions" in caplog.text
+    assert (sorter.MOVIES / "Tornado (2025)" / "tornado.mkv").read_bytes() == b"x" * 10
+
+
+def test_replace_refuses_a_video_much_shorter_than_the_old_one(library, host_paths):
+    library_file("series/The Bear (2022)/season_02/The.Bear.s02.e05.720p.mkv", b"x" * 1800)
+    item = sorter.DOWNLOADS / "The.Bear.S02E05.1080p.WEB"
+    download(f"{item.name}/the.bear.s02e05.1080p.mkv", size=900)
+    download(f"{item.name}/.replace", size=0)
+
+    with pytest.raises(sorter.Duplicate, match="not replaced"):
+        sorter.file_into_library(item, sorter.plan(item))
+
+    assert (item / ".duplicate").read_text() == (
+        "not replaced: the.bear.s02e05.1080p.mkv runs 15 min, "
+        "/mnt/series/The Bear (2022)/season_02/The.Bear.s02.e05.720p.mkv runs 30 min\n"
+    )
+    assert len(library_files(library)) == 1
+
+
+def test_replace_refuses_a_video_ffprobe_cannot_read(library, monkeypatch):
+    library_file("movies/Tornado (2025)/tornado.720p.mkv")
+    monkeypatch.setattr(sorter, "video_seconds", lambda path: None if path.is_relative_to(sorter.DOWNLOADS) else 5400)
+    item = sorter.DOWNLOADS / "Tornado.2025.1080p"
+    download(f"{item.name}/tornado.1080p.mkv")
+    download(f"{item.name}/.replace", size=0)
+
+    with pytest.raises(sorter.Duplicate, match="can't read the length of tornado.1080p.mkv"):
+        sorter.file_into_library(item, sorter.plan(item))
+
+
+def test_a_game_already_in_the_library_is_a_duplicate_but_its_update_is_not(library):
+    library_file("games/Phantom Blade Zero (2025)/Phantom Blade Zero.iso")
+    item = sorter.DOWNLOADS / "Phantom Blade Zero update 301524 - 302256 - more games on GLOAD.cc"
+    download(f"{item.name}/update.exe")
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    other = sorter.DOWNLOADS / "Phantom.Blade.Zero-RUNE"
+    download(f"{other.name}/setup.exe")
+    with pytest.raises(sorter.Duplicate):
+        sorter.file_into_library(other, sorter.plan(other))
+
+
+def test_replacing_a_game_keeps_its_updates_and_drops_empty_folders(library):
+    library_file("games/Phantom Blade Zero (2025)/Phantom Blade Zero.iso")
+    library_file("games/Phantom Blade Zero (2025)/redist/vcredist.exe")
+    library_file("games/Phantom Blade Zero (2025)/update-301524-302256/update.exe")
+    item = sorter.DOWNLOADS / "Phantom.Blade.Zero-RUNE"
+    download(f"{item.name}/setup.exe")
+    download(f"{item.name}/.replace", size=0)
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert library_files(library) == [
+        "games/Phantom Blade Zero (2025)/setup.exe",
+        "games/Phantom Blade Zero (2025)/update-301524-302256/update.exe",
+    ]
+
+
+def test_watch_marks_a_duplicate_once_and_files_it_when_replace_is_added(library, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(sorter, "SETTLE_SECONDS", 0)
+    library_file("movies/Tornado (2025)/tornado.720p.mkv", b"x" * 1000)
+    download("Tornado.2025.1080p/tornado.1080p.mkv")
+
+    def add_replace(round_number):
+        if round_number == 5:
+            download("Tornado.2025.1080p/.replace", size=0)
+
+    run_rounds(monkeypatch, rounds=8, before_round=add_replace)
+
+    assert caplog.text.count("Leaving Tornado.2025.1080p: already in the library") == 1
+    assert library_files(library) == ["movies/Tornado (2025)/tornado.1080p.mkv"]
 
 
 def test_a_first_version_logs_no_duplicate(library, caplog):
