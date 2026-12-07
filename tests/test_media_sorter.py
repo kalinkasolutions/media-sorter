@@ -1471,3 +1471,59 @@ def test_api_health_and_unknown_paths(api):
     assert call(f"{api}/health")[0] == 200
     assert call(f"{api}/identify")[0] == 404
     assert call(f"{api}/other", b"{}")[0] == 404
+
+
+# One version per download
+
+
+def test_swapping_skip_for_replace_gets_the_download_filed(library, monkeypatch):
+    monkeypatch.setattr(sorter, "SETTLE_SECONDS", 0)
+    download("Tornado.2025.1080p/tornado.mkv")
+    skip = download("Tornado.2025.1080p/.skip", size=0)
+
+    def swap_markers(round_number):
+        if round_number == 3:
+            skip.unlink()
+            download("Tornado.2025.1080p/.replace", size=0)
+
+    run_rounds(monkeypatch, rounds=6, before_round=swap_markers)
+
+    assert library_files(library) == ["movies/Tornado (2025)/tornado.mkv"]
+
+
+def test_an_episode_and_its_converted_copy_file_only_the_copy(library, caplog):
+    item = sorter.DOWNLOADS / "Modern.Family.S01.1080p.WEB.H264"
+    download(f"{item.name}/modern.family.s01e01.1080p.web.h264.mkv", size=3000)
+    download(f"{item.name}/Modern.Family.s01.e01.Pilot.1080p.HEVC.mkv", size=1000)
+    download(f"{item.name}/modern.family.s01e02.1080p.web.h264.mkv", size=3000)
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert library_files(library) == [
+        "series/Modern Family (2009)/season_01/Modern.Family.s01.e01.Pilot.1080p.HEVC.mkv",
+        "series/Modern Family (2009)/season_01/Modern.Family.s01.e02.The.Bicycle.Thief.1080p.H264.mkv",
+    ]
+    assert (item / "modern.family.s01e01.1080p.web.h264.mkv").exists()
+    assert "1 videos are other versions of what was filed" in caplog.text
+
+
+def test_a_movie_and_its_converted_copy_file_only_the_copy(library):
+    item = sorter.DOWNLOADS / "Tornado.2025.1080p"
+    download(f"{item.name}/tornado.2025.1080p.x264.mkv", size=5000)
+    download(f"{item.name}/Tornado (2025) 1080p HEVC.mkv", size=2000)
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert library_files(library) == ["movies/Tornado (2025)/Tornado (2025) 1080p HEVC.mkv"]
+    assert (item / "tornado.2025.1080p.x264.mkv").exists()
+
+
+def test_a_small_hevc_trailer_does_not_take_the_movie_s_place(library):
+    item = sorter.DOWNLOADS / "Tornado.2025.1080p"
+    download(f"{item.name}/tornado.2025.1080p.x264.mkv", size=5000)
+    download(f"{item.name}/trailer.x265.mkv", size=300)
+
+    sorter.file_into_library(item, sorter.plan(item))
+
+    assert library_files(library) == ["movies/Tornado (2025)/tornado.2025.1080p.x264.mkv"]
+    assert not item.exists()
