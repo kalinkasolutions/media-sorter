@@ -83,6 +83,8 @@ DUPLICATE_MARKER = ".duplicate"
 MARKERS = {SKIP_MARKER, REPLACE_MARKER, DUPLICATE_MARKER}
 # a different cut or a PAL speed-up runs a few percent shorter, a broken download much shorter
 MIN_REPLACEMENT_LENGTH = 0.9
+# a converted copy is at least this share of its original's size; extras like trailers are smaller
+MIN_VERSION_SHARE = 0.2
 # names an unfinished copy in the library, so a leftover from a killed container is plainly safe to delete
 PARTIAL_SUFFIX = ".media-sorter.partial"
 
@@ -135,9 +137,11 @@ def files_in(item: Path) -> list[Path]:
     return [path for path in item.rglob("*") if path.is_file()]
 
 
-def snapshot(item: Path) -> tuple[int, int]:
+def snapshot(item: Path) -> tuple[int, int, tuple[str, ...]]:
     files = files_in(item)
-    return len(files), sum(path.stat().st_size for path in files)
+    # the markers by name: swapping .skip for .replace changes neither the count nor the size
+    markers = tuple(sorted(path.name for path in files if path.name in MARKERS and path.parent == item))
+    return len(files), sum(path.stat().st_size for path in files), markers
 
 
 def is_unfinished(item: Path) -> bool:
@@ -357,10 +361,45 @@ def plan(item: Path) -> list[Placement]:
     main = guesses[videos[0]]
 
     if main.get("type") == "episode":
-        placements = [plan_episode(video, guess) for video, guess in guesses.items()]
+        placements = [plan_episode(video, guess) for video, guess in one_version_per_episode(guesses).items()]
     else:
-        placements = [plan_movie(videos[0], main)]
+        movie = preferred_version(videos, guesses)
+        placements = [plan_movie(movie, guesses[movie])]
     return placements + subtitle_placements(item, placements)
+
+
+def is_converted(guess: dict) -> bool:
+    return guess.get("video_codec") == "H.265"
+
+
+def preferred_version(videos: list[Path], guesses: dict[Path, dict]) -> Path:
+    """The converted copy when the download also holds its original, else the biggest video.
+    A converted copy is a fraction of the original's size, but no tiny extra like a trailer."""
+    biggest = videos[0]
+    converted = [video for video in videos if is_converted(guesses[video])
+                 and video.stat().st_size >= biggest.stat().st_size * MIN_VERSION_SHARE]
+    return converted[0] if converted else biggest
+
+
+def one_version_per_episode(guesses: dict[Path, dict]) -> dict[Path, dict]:
+    """One video per episode: an original next to its converted copy must not go in as well."""
+    by_episode: dict[tuple, list[Path]] = {}
+    for video, guess in guesses.items():
+        episodes = guess.get("episode")
+        key = (guess.get("season"), tuple(episodes) if isinstance(episodes, list) else episodes)
+        by_episode.setdefault(key, []).append(video)
+    chosen = [preferred_version(videos, guesses) for videos in by_episode.values()]
+    return {video: guesses[video] for video in guesses if video in chosen}
+
+
+def other_versions_left(item: Path, placements: list[Placement]) -> list[Path]:
+    """Videos that stay in the download and are too big for extras: originals of what gets filed.
+    Asked before filing, while the filed videos are still there to compare with."""
+    filed = [placement.source for placement in placements if is_video(placement.source)]
+    if not filed or not item.is_dir():
+        return []
+    smallest = min(video.stat().st_size for video in filed)
+    return [video for video in videos_in(item) if video not in filed and video.stat().st_size >= smallest * MIN_VERSION_SHARE]
 
 
 def subtitle_placements(item: Path, video_placements: list[Placement]) -> list[Placement]:
@@ -863,6 +902,7 @@ def file_into_library(item: Path, placements: list[Placement]) -> None:
             mark_duplicate(item, problems)
             raise Duplicate("; ".join(problems))
 
+    kept_versions = other_versions_left(item, placements)
     for number, placement in enumerate(placements):
         # a big download takes a while: a .skip added meanwhile stops it before the next file
         if is_kept_out(item):
@@ -893,6 +933,11 @@ def file_into_library(item: Path, placements: list[Placement]) -> None:
     (item / DUPLICATE_MARKER).unlink(missing_ok=True)
     if is_kept_out(item):
         log.info("Filed %s, but kept the download folder: it got a %s file", item.name, SKIP_MARKER)
+        return
+    if kept_versions:
+        # never deleted unasked: the original of a converted copy is still a whole video
+        log.warning("Filed %s, but kept the download folder: %d videos are other versions of what was filed, like %s",
+                    item.name, len(kept_versions), kept_versions[0].relative_to(item))
         return
     unmatched = [path for path in files_in(item) if path.suffix.lower() in SUBTITLE_EXTENSIONS]
     if unmatched:
@@ -968,9 +1013,9 @@ def startup_message(entries: int) -> str:
 
 def watch() -> None:
     global run_now
-    first_seen_unchanged: dict[Path, tuple[tuple[int, int], float]] = {}
+    first_seen_unchanged: dict[Path, tuple[tuple, float]] = {}
     # remembered so an unrecognised download is only retried once its content changes
-    skipped: dict[Path, tuple[int, int]] = {}
+    skipped: dict[Path, tuple] = {}
     reported_unfinished: set[Path] = set()
 
     while True:
