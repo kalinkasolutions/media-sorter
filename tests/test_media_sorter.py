@@ -1527,3 +1527,12 @@ def test_a_small_hevc_trailer_does_not_take_the_movie_s_place(library):
 
     assert library_files(library) == ["movies/Tornado (2025)/tornado.2025.1080p.x264.mkv"]
     assert not item.exists()
+
+
+def test_an_episode_named_after_its_group_takes_the_show_from_its_folder(library):
+    item = sorter.DOWNLOADS / "Modern Family"
+    download(f"{item.name}/season_01/MF-hddl-S01E01.mkv")
+
+    assert [placement.destination for placement in sorter.plan(item)] == [
+        sorter.SERIES / "Modern Family (2009)" / "season_01" / "Modern.Family.s01.e01.Pilot.mkv",
+    ]

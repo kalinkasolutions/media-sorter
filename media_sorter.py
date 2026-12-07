@@ -479,6 +479,9 @@ def show_match(video: Path, guess: dict) -> TmdbMatch:
         raise NotRecognised(f"{video.name} spans several seasons")
     queries = list(filter(None, [guess["title"], without_group_tag(guess["title"])]))
     show = next(filter(None, (tmdb_lookup("tv", query, guess.get("year")) for query in queries)), None)
+    # "Desperate Housewives/season_01/DH-hddl-S01E13.mkv": the file names a group, the folder the show
+    if not show and (folder := show_named_by_folder(video)):
+        show = tmdb_lookup("tv", folder["title"], folder.get("year"))
     if not show:
         raise NotRecognised(f"TMDb has no series '{guess['title']}'")
     return show
